@@ -3,13 +3,21 @@
 Every MCP request needs an OAuth access token from Neon Auth (Managed Better
 Auth with its OAuth provider plugin). People sign in with a 6-digit code sent
 by email, on the /login and /consent pages served below. A valid token isn't
-enough: its user id (`sub`) must also be in ALLOWED_USER_IDS.
+enough: its user id (`sub`) must also have a row in the members table
+(kitchen_members.py, task 16). No row means 403. If the members table can't be
+read, the request is refused (503), never let through. Member lookups are
+cached for 30 seconds, so adding or removing a member needs no restart.
 
 Required env vars (the server refuses to start without them, see load_config):
   AUTH_ISSUER       the Neon branch's Auth URL, exact, e.g. https://ep-….neonauth…/neondb/auth
   AUTH_RESOURCE     this server's MCP URL, e.g. https://<service>.onrender.com/mcp
   AUTH_JWKS_URL     <AUTH_ISSUER>/.well-known/jwks.json
-  ALLOWED_USER_IDS  comma-separated Neon user ids allowed to use the server
+
+ALLOWED_USER_IDS is no longer required. It's read once, by server.py, to seed
+an empty members table; otherwise it's ignored.
+
+Tools learn who's calling from the verified token (current_user_id), never
+from a tool argument.
 
 Logs carry rejection reasons and, for "not allowed", the user id only. Never
 tokens, codes, emails or query strings.
@@ -20,17 +28,18 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import anyio
 import jwt
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 
-REQUIRED_ENV = ("AUTH_ISSUER", "AUTH_RESOURCE", "AUTH_JWKS_URL", "ALLOWED_USER_IDS")
+REQUIRED_ENV = ("AUTH_ISSUER", "AUTH_RESOURCE", "AUTH_JWKS_URL")
 
 STATIC_DIR = Path(__file__).parent / "static"
 CLIENT_JS = "neon-auth-client.js"  # built by auth-client/ (see auth-client/README.md)
@@ -47,7 +56,6 @@ class AuthConfig:
     issuer: str
     resource: str
     jwks_url: str
-    allowed_user_ids: frozenset[str]
 
 
 def load_config(environ=os.environ) -> AuthConfig:
@@ -56,17 +64,14 @@ def load_config(environ=os.environ) -> AuthConfig:
     There's deliberately no way to run without auth.
     """
     values = {k: (environ.get(k) or "").strip() for k in REQUIRED_ENV}
-    allowed = frozenset(u.strip() for u in values["ALLOWED_USER_IDS"].split(",") if u.strip())
     missing = [k for k in REQUIRED_ENV if not values[k]]
-    if not allowed and "ALLOWED_USER_IDS" not in missing:
-        missing.append("ALLOWED_USER_IDS")
     if missing:
         sys.exit(
             "kitchen-inventory refuses to start: missing or empty env var(s): "
             + ", ".join(missing)
             + ". Every MCP request requires sign-in; see README.md (Sign-in)."
         )
-    return AuthConfig(values["AUTH_ISSUER"], values["AUTH_RESOURCE"], values["AUTH_JWKS_URL"], allowed)
+    return AuthConfig(values["AUTH_ISSUER"], values["AUTH_RESOURCE"], values["AUTH_JWKS_URL"])
 
 
 # --- Token verification (plugged into FastMCP) --------------------------------
@@ -123,19 +128,37 @@ def fastmcp_auth_kwargs(config: AuthConfig) -> dict:
     }
 
 
-# --- Allowlist ----------------------------------------------------------------
+# --- Who's calling ---------------------------------------------------------------
+
+def current_user_id() -> str:
+    """The signed-in user's id: the verified access token's `sub`.
+
+    Raises if there's no token. Behind sign-in every MCP request has one, so
+    this means a tool was called outside a signed-in request: a bug, not a
+    user to guess at.
+    """
+    token = get_access_token()
+    if token is None or not token.subject:
+        raise RuntimeError("no signed-in user: tools need a verified access token")
+    return token.subject
+
+
+# --- Allowlist: the members table ---------------------------------------------------
 
 class AllowlistMiddleware:
-    """403 for a valid token whose user isn't in ALLOWED_USER_IDS.
+    """403 for a valid token whose user has no members row; 503 if the
+    members table can't be read (fail closed).
 
     Must run after the SDK's AuthenticationMiddleware (it reads scope["user"]),
     so install_allowlist appends it as the innermost middleware. Requests
     without a valid token pass through to the SDK, which answers 401.
+    is_member(user_id) is a blocking call (it may read the database), so it
+    runs in a worker thread.
     """
 
-    def __init__(self, app, allowed_user_ids: frozenset[str], mcp_path: str):
+    def __init__(self, app, is_member: Callable[[str], bool], mcp_path: str):
         self.app = app
-        self.allowed = allowed_user_ids
+        self.is_member = is_member
         self.mcp_path = mcp_path.rstrip("/")
 
     async def __call__(self, scope, receive, send):
@@ -143,24 +166,36 @@ class AllowlistMiddleware:
             scope["path"] == self.mcp_path or scope["path"].startswith(self.mcp_path + "/")
         ):
             user = scope.get("user")
-            if isinstance(user, AuthenticatedUser) and user.access_token.subject not in self.allowed:
-                _log("not_allowed", sub=user.access_token.subject)
-                response = JSONResponse(
-                    {"error": "forbidden",
-                     "error_description": "This account is not allowed on this server."},
-                    status_code=403,
-                )
-                await response(scope, receive, send)
-                return
+            if isinstance(user, AuthenticatedUser):
+                sub = user.access_token.subject
+                try:
+                    allowed = await anyio.to_thread.run_sync(self.is_member, sub)
+                except Exception as e:
+                    _log("member_check_failed", reason=type(e).__name__)
+                    response = JSONResponse(
+                        {"error": "temporarily_unavailable",
+                         "error_description": "Can't check membership right now. Try again shortly."},
+                        status_code=503,
+                    )
+                    await response(scope, receive, send)
+                    return
+                if not allowed:
+                    _log("not_allowed", sub=sub)
+                    response = JSONResponse(
+                        {"error": "forbidden",
+                         "error_description": "This account is not allowed on this server."},
+                        status_code=403,
+                    )
+                    await response(scope, receive, send)
+                    return
         await self.app(scope, receive, send)
 
 
-def install_allowlist(app, config: AuthConfig, mcp_path: str) -> None:
+def install_allowlist(app, is_member: Callable[[str], bool], mcp_path: str) -> None:
     from starlette.middleware import Middleware
     if app.middleware_stack is not None:
         raise RuntimeError("install_allowlist must run before the app handles a request")
-    app.user_middleware.append(Middleware(AllowlistMiddleware, allowed_user_ids=config.allowed_user_ids,
-                                          mcp_path=mcp_path))
+    app.user_middleware.append(Middleware(AllowlistMiddleware, is_member=is_member, mcp_path=mcp_path))
 
 
 # --- Access log: never log query strings --------------------------------------

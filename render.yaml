@@ -11,12 +11,11 @@ services:
     envVars:
       - key: DATABASE_URL
         sync: false
-      # Sign-in (README.md, "Sign-in"). The server refuses to start without all four.
+      # Sign-in (README.md, "Sign-in"). The server refuses to start without these three.
+      # Who may sign in is the members table, not an env var (README.md, "Members and plans").
       - key: AUTH_ISSUER
         sync: false
       - key: AUTH_RESOURCE
         sync: false
       - key: AUTH_JWKS_URL
-        sync: false
-      - key: ALLOWED_USER_IDS
         sync: false

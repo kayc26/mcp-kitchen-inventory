@@ -4,6 +4,10 @@ An AI model only knows what's in its context window — it can't see what's
 actually in your kitchen. This server hands it that: add, remove, and list
 food items across any storage location (fridge, freezer, pantry, ...), with
 low-stock flags. See docs/adr/ for every choice made here.
+
+The inventory is shared by every member. Members on the "recipes" plan also
+get a recipe box of their own (kitchen_recipes.py): saved recipes, the "this
+week" list, and home cooks (task 16).
 """
 import datetime
 import difflib
@@ -11,11 +15,14 @@ import os
 import re
 from zoneinfo import ZoneInfo
 
+import anyio
 import psycopg
 from mcp.server.fastmcp import FastMCP
 from starlette.responses import JSONResponse, PlainTextResponse
 
 import kitchen_auth
+import kitchen_members
+import kitchen_recipes
 
 # Sign-in is required (ADR-0002, task 15). Exits here if an auth env var is
 # missing, before anything else runs.
@@ -67,6 +74,12 @@ def _init_db() -> None:
             SELECT 'fridge' UNION SELECT 'freezer' UNION SELECT DISTINCT location FROM items
             ON CONFLICT DO NOTHING
         """)
+        kitchen_members.init_schema(conn)
+        kitchen_recipes.init_schema(conn)
+        # One-time seed from the old allowlist variable (task 16): only when
+        # members is empty, so it never runs twice. Otherwise it's ignored.
+        if seeded := kitchen_members.seed_from_allowed_ids(conn, os.environ.get("ALLOWED_USER_IDS")):
+            print(f"members: seeded {seeded} free members from ALLOWED_USER_IDS", flush=True)
 
 _init_db()
 
@@ -715,6 +728,34 @@ def get_expiring(days: int = 7, include_expired: bool = True) -> dict:
         "unparseable_count": unparseable_count,
     }
 
+# The recipe box (task 16): 12 tools for members on the "recipes" plan. Each
+# checks the plan when called; the tool list below hides them from free members.
+for _tool in kitchen_recipes.TOOLS:
+    mcp.tool()(_tool)
+
+RECIPE_TOOL_NAMES = kitchen_recipes.tool_names()
+
+async def _list_tools_for_caller():
+    """tools/list for the signed-in user: free members see only the inventory
+    tools, so Claude never loads the recipe tools' descriptions for them.
+
+    Registered on the SDK's low-level list_tools hook, replacing FastMCP's
+    default handler for MCP requests only. mcp.list_tools() itself stays
+    unfiltered, so /stats still counts every registered tool. If the plan
+    can't be read, the list is the free one.
+    """
+    tools = await mcp.list_tools()
+    token = kitchen_auth.get_access_token()
+    try:
+        plan = token and await anyio.to_thread.run_sync(kitchen_members.plan_of, token.subject)
+    except Exception:
+        plan = "free"
+    if plan == "recipes":
+        return tools
+    return [t for t in tools if t.name not in RECIPE_TOOL_NAMES]
+
+mcp._mcp_server.list_tools()(_list_tools_for_caller)
+
 # GET /stats: aggregate counts for a public stats page. Counts only, never row
 # content. No monthly series: items has no created timestamp, so inventory
 # history comes from the showcase repo's daily snapshots instead.
@@ -760,15 +801,15 @@ async def stats(request):
     })
 
 def build_app():
-    """The ASGI app: FastMCP's streamable-HTTP app plus the user allowlist."""
+    """The ASGI app: FastMCP's streamable-HTTP app plus the members allowlist."""
     app = mcp.streamable_http_app()
-    kitchen_auth.install_allowlist(app, AUTH_CONFIG, mcp.settings.streamable_http_path)
+    kitchen_auth.install_allowlist(app, kitchen_members.is_member, mcp.settings.streamable_http_path)
     return app
 
 if __name__ == "__main__":
     import uvicorn
 
     kitchen_auth.install_access_log_filter()
-    # Same as mcp.run(transport="streamable-http"), with the allowlist added.
+    # Same as mcp.run(transport="streamable-http"), with the members allowlist added.
     uvicorn.run(build_app(), host=mcp.settings.host, port=mcp.settings.port,
                 log_level=mcp.settings.log_level.lower())

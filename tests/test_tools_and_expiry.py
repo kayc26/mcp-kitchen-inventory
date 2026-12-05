@@ -28,6 +28,10 @@ def test_exposed_tools():
     assert names == {
         "list_inventory", "add_item", "use_item",
         "update_item", "remove_item", "remove_location", "check_low_stock", "get_expiring",
+        # The recipe box (task 16), shown only to members on the recipes plan.
+        "save_recipe", "update_saved_recipe", "get_saved_recipe", "list_saved_recipes",
+        "log_home_cook", "update_home_cook", "delete_home_cook", "get_dish_history",
+        "get_recent", "search_experiences", "get_explored", "get_family_collections",
     }
     assert not hasattr(server, "my_tool")
 
