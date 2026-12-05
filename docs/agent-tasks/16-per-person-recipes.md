@@ -1,8 +1,9 @@
-# 16. kitchen-inventory: per-person recipes and home cooks (decided 2026-11-20, see ADR-0001 and ADR-0003)
+# 16. kitchen-inventory: per-person recipes and home cooks (decided 2026-11-20, see ADR-0001 and ADR-0003; plans added 2026-12-04, see ADR-0004)
 
 Save in the repo as docs/agent-tasks/16-per-person-recipes.md. Moves saved recipes, the
 "this week" list, and home cooks from food-journal (database kayfoodlab) into kitchen,
-owned per person, without a dish catalog (Kay, 2026-11-20). Profiles (ADR-0003
+owned per person, without a dish catalog (Kay, 2026-11-20). The recipe tools are a
+paid plan: only users on the "recipes" plan see them (ADR-0004). Profiles (ADR-0003
 decision 7), packaging kitchen as a plugin, and removing these tools from food-journal
 are later prompts.
 
@@ -12,11 +13,13 @@ used by Claude as a connector. It's a Python FastMCP server on Render, database 
 in Neon project my-fridge-inventory. Every MCP request requires sign-in (task 15,
 kitchen_auth.py): the verified access token's sub is the user id, and only ids in
 ALLOWED_USER_IDS get through. The inventory stays shared and unchanged.
+ALLOWED_USER_IDS stays the list of who gets in; this task doesn't move it.
 
 Goal: each person has their own saved recipes, "this week" list, and home cooks in
 kitchen. Today these live in my food-journal server (repo ~/CIS7000/food-journal,
 database kayfoodlab in the same Neon project). Port them, scope them per person, and
-copy my existing rows in as mine. Read food-journal's server.py for the current tables
+copy my existing rows in as mine. Only users on the "recipes" plan get these tools;
+everyone else keeps just the inventory. Read food-journal's server.py for the current tables
 and tools before you start; port behavior as it is unless this prompt says otherwise.
 
 Work on a new branch "recipes" from main.
@@ -66,7 +69,26 @@ Work on a new branch "recipes" from main.
      food-journal does now (ADR-0003 decision 5: cooking is one record, the home cook).
      Only your own recipes can be linked.
 
-4. Copy my data: a script scripts/import_from_kayfoodlab.py with --owner <user id>,
+4. Plans (ADR-0004). Two plans: "free" (the 8 inventory tools) and "recipes" (those
+   plus the 12 tools above). Claude loads every tool description it's shown into
+   every chat, so free users must not be shown the recipe tools at all.
+   - Table user_plans in neondb (created idempotently at startup): user_id TEXT
+     PRIMARY KEY, plan TEXT NOT NULL CHECK (plan IN ('free', 'recipes')), paid_until
+     DATE (NULL = no end date), updated_at. A user with no row is on free. A user is
+     on recipes when plan = 'recipes' and paid_until is NULL or on or after today
+     (America/New_York, like the inventory). When it lapses, their rows stay.
+   - The tool list the server returns (tools/list) depends on the signed-in user's
+     plan: free users get only the 8 inventory tools. Use the SDK's own hooks if it
+     has them; explain what you chose.
+   - Every recipe tool also checks the plan when called. A free user calling one by
+     name gets a short message saying the recipe box is a paid plan, and nothing is
+     read or written.
+   - GET /stats is unchanged: "tools" still counts every registered tool.
+   - A script scripts/set_plan.py with --user (a user id, or an email looked up in
+     neon_auth."user"), --plan free|recipes, optional --until YYYY-MM-DD,
+     --source-url and --dry-run. It prints the user's plan before and after.
+
+5. Copy my data: a script scripts/import_from_kayfoodlab.py with --owner <user id>,
    --source-url and --dry-run. It reads kayfoodlab and writes neondb:
    - all saved recipes (254, 1 on "this week") and home cooks (10), owned by --owner,
      each with its dish's canonical_name as dish, plus name_zh, cuisine and
@@ -77,16 +99,17 @@ Work on a new branch "recipes" from main.
    choose and explain). --dry-run prints counts and changes nothing. It doesn't modify
    kayfoodlab. It prints before and after counts so I can compare.
 
-5. README: the new tools, that recipes and home cooks are per person, how roommates
-   read each other's, and how to run the import. Update the tool count in the README
-   and keep GET /stats unchanged.
+6. README: the new tools, that recipes and home cooks are per person, how roommates
+   read each other's, the two plans and how to set one, and how to run the import.
+   Update the tool count in the README and keep GET /stats unchanged.
 
 Do not build: profiles or a profile tool, a households table, item owners, editing
 another person's recipes, a shared recipe box, name translation or normalization,
-roles or admins, meals or check-ins, dine-outs, places or lists, a dish catalog or
-aliases, removing anything from food-journal, moving kayfoodlab to a new
-project, packaging kitchen as a plugin or moving skills, changes to the inventory
-tools or /stats, or anything else new.
+roles or admins, payments or Stripe, prices, trials, other plans, gating inventory
+tools, moving ALLOWED_USER_IDS into the database, meals or check-ins, dine-outs,
+places or lists, a dish catalog or aliases, removing anything from food-journal,
+moving kayfoodlab to a new project, packaging kitchen as a plugin or moving skills,
+changes to the inventory tools or /stats, or anything else new.
 
 Constraints:
 - Never run tests, the import or experiments against the production branch. Use the
@@ -100,6 +123,10 @@ Constraints:
   per user; person matching and the unknown-person message; dish matching by dish or
   name_zh and the similar-names hint; the import on a test copy
   (counts match, links remapped, running twice adds nothing, --dry-run writes nothing).
+  Plans: a free user's tool list has only the inventory tools and a recipes user's
+  has all 20; a free user calling a recipe tool is refused and nothing changes; a
+  lapsed paid_until counts as free; no row counts as free; set_plan.py by id and by
+  email, and --dry-run writes nothing.
   Every existing test passes.
 - Commit this task file as docs/agent-tasks/16-per-person-recipes.md on recipes.
 
@@ -108,7 +135,10 @@ my go:
 a. Merge recipes to main and deploy. The new tables are created empty.
 b. Run the import with --dry-run against production, show me the counts, then run it
    for real with --owner set to my user id (Render's ALLOWED_USER_IDS has it).
-c. I check from the Claude app: list my saved recipes, my "this week" list, and my
+   Then set my plan to recipes with no end date (set_plan.py, dry run first). Every
+   other user stays on free.
+c. I reconnect the connector so my tool list includes the recipe tools, then check
+   from the Claude app: list my saved recipes, my "this week" list, and my
    recent home cooks, and compare with food-journal.
 d. Until food-journal's copies of these tools are removed (the next prompt), both
    connectors offer tools with the same names. Tell me which connector to turn off for
