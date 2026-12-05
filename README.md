@@ -1,91 +1,102 @@
-# kitchen-inventory — the CAM MCP starter
+# kitchen-inventory
 
-*A rig for your experiments, not a finished thing. Cloned in Session 3 of
-Computationally Assisted Metacognition (CIS 7000, Penn, Fall 2026).*
+An MCP server that tracks the food in a shared household: fridge, freezer,
+pantry, or any other place you name. Claude uses it as a connector, so you can
+say *"we used half the milk"* or *"what expires this week?"* and it updates or
+reads the real inventory.
 
-The premise, in one breath: **an AI model only knows what is in its context
-window — and an MCP server is how you hand it an instrument** so it can reach
-what it lacks (a clock, a dataset, your notes, a museum's collection).
-Building one is not hard. That is the whole lesson. By the end of the hour
-yours will be running, connected to Claude, and answering questions the bare
-model cannot.
+- **Live:** `https://sous-chef-3zoz.onrender.com/mcp` (Render service `sous-chef`)
+- **Database:** Neon project `my-fridge-inventory`, database `neondb`, branch `production`
+- **Sign-in required:** every request needs an allowed, signed-in user (see [Sign-in](#sign-in))
 
-## What's in the rig
+Started from the CIS 7000 (Penn, Fall 2026) MCP starter template.
 
-- `server.py` — a small, working MCP server: a food inventory
-  tracker (fridge, freezer, pantry, or any location you name) backed by
-  Postgres. Eight tools: `list_inventory`, `add_item`, `use_item`, `update_item`,
-  `remove_item`, `remove_location`, `check_low_stock`, `get_expiring`. Leftovers added with
-  a `made_date` and no `expiry` get `expiry = made_date + 4 days`.
-- `docs/adr/` — **the choices live here, not in the code.** Every decision
-  this repo made for you is written down with its reasons, so you inherit
-  understanding, not just files. Disagree with one? Write the next ADR.
-- `docs/TRACKS.md` — three feasible directions, sized for one session.
-- `.vscode/` — the environment configures itself (extensions, project color).
-- `render.yaml` — one-click deploy to Render's free tier, so your instrument
-  gets a URL anyone's Claude can connect to.
+## Tools
 
-## What you might need to install (once per machine)
+All allowed users share one inventory. Tools take no user argument.
 
-macOS ships less than you'd think. In Terminal, in order (skip what you have):
+| Tool | What it does |
+|---|---|
+| `list_inventory` | List items, in one location or all |
+| `add_item` | Add an item; numeric quantities are summed with what's there |
+| `use_item` | Subtract an amount used, in the item's stored unit; removes it when none is left |
+| `update_item` | Change one field: quantity, expiry, location, name, details, made_date or low_threshold |
+| `remove_item` | Remove an item |
+| `remove_location` | Remove an empty location |
+| `check_low_stock` | List items at or below their `low_threshold` |
+| `get_expiring` | Items expiring within N days, expired ones included by default |
 
-```bash
-# 1. Homebrew — the missing package manager for macOS (from brew.sh):
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-# 2. uv — the Python project runner (installs Python itself if needed):
-brew install uv
-# 3. cloudflared — the tunnel that lets claude.ai reach your laptop:
-brew install cloudflared
-# 4. git — Apple installs it on first use; this just triggers that:
-git --version
-```
+Behavior worth knowing:
 
-Windows: Do all of this inside WSL (see the course setup guide); the same
-commands work there with `apt`-flavored Homebrew or the uv curl installer.
+- Items have a short generic name plus a free-form `details` field.
+  Names match regardless of singular or plural, and against details.
+  When nothing matches, the tool lists up to 5 similar names.
+- Locations are free-form and persist until removed.
+- A leftover added with a `made_date` and no `expiry` gets
+  `expiry = made_date + 4 days`.
+- Dates are `YYYY-MM-DD`; "today" is America/New_York.
 
-## Run it (2 minutes)
+## Files
 
-```bash
-uv run server.py     # THAT'S IT — environment built, deps resolved, server up (port 8000)
-```
+| Path | What |
+|---|---|
+| `server.py` | The MCP server: tools, Postgres storage, `/stats` |
+| `kitchen_auth.py` | Token verification and the user allowlist |
+| `static/neon-auth-client.js` | Neon's browser auth client for `/login` and `/consent`, built from `auth-client/` |
+| `tests/` | pytest suite |
+| `scripts/backfill_leftover_expiry.py` | One-off backfill of leftover expiry dates |
+| `docs/adr/` | Decisions and their reasons |
+| `docs/agent-tasks/` | The prompt for each task, in order |
+| `render.yaml` | Blueprint for a first-time Render deploy (the live service doesn't use it, see [Deploy](#deploy)) |
 
-Why not `pip install`? Your machine will refuse, and it's right to — see
-`docs/adr/0004-virtual-environments-and-uv.md`: every project gets its own room.
+## Run locally
 
-Then hand it to your **local** collaborator (the claude CLI reaches localhost;
-the browser claude.ai can't — it calls from the cloud, which is exactly why
-deployment exists):
+Needs [uv](https://docs.astral.sh/uv/) (`brew install uv`).
 
 ```bash
-claude mcp add --transport http kitchen-inventory http://localhost:8000/mcp
+uv run server.py     # serves http://localhost:8000/mcp
 ```
 
-Ask it: *"What's in my fridge? Add 2 eggs, expiry 2026-10-01."* The model
-still can't see inside your fridge; it learned to consult one. Yours.
+The server refuses to start unless `DATABASE_URL` and the four auth variables
+are set (see [Sign-in](#sign-in)). For local sign-in, point them at a Neon
+branch with Neon Auth and the OAuth server set up for your local or tunnel URL.
 
-**To reach the browser claude.ai, a tunnel is REQUIRED** — claude.ai calls
-from Anthropic's cloud and can never see your laptop directly:
+## Tests
 
 ```bash
-brew install cloudflared          # once
-cloudflared tunnel --url http://localhost:8000   # prints your public URL
+DATABASE_URL='<Neon test branch connection string>' uv run --with pytest python -m pytest -q
 ```
 
-Add that URL (`https://…trycloudflare.com/mcp`) in claude.ai → Settings →
-Connectors — both surfaces now hold your instrument. The tunnel dies with
-your terminal; when you want a PERMANENT home, deploy to Render (ADR-0003).
+Use the Neon `test` branch, never `production`: tests write to the database.
+The auth variables are faked in `tests/conftest.py`. A full run takes several
+minutes because of the many small database calls.
 
-## Deploy it — a permanent home (Render, free)
+## Deploy
 
-The tunnel dies with your terminal. For an instrument that outlives your laptop:
+The live service, `sous-chef`, is a Render **Web Service created by hand**,
+not from the Blueprint. So Render ignores `render.yaml`; its settings live in
+the Render dashboard:
 
-1. **render.com** → Sign in **with GitHub** (the account holding your repo).
-2. **New +** → **Blueprint** → select your repo → **Apply**. (`render.yaml` does the rest.)
-3. ~2 minutes of build → copy your `https://….onrender.com` URL.
-4. claude.ai → Settings → Connectors → edit `kitchen-inventory` → swap URL to the Render one + `/mcp`.
+| Setting | Value |
+|---|---|
+| Branch | `main` |
+| Runtime | Python 3, free instance |
+| Build command | `pip install "mcp[cli]>=1.17,<2" "psycopg[binary]>=3.1,<4" "pyjwt[crypto]>=2.8,<3"` |
+| Start command | `python server.py` |
+| Env vars | the five in [Sign-in](#sign-in) |
 
-Free-tier truth (ADR-0003): the instance naps when idle — first call after a nap
-takes ~30s. Fine for an instrument; now you know why.
+**To ship a code change:** merge it to `main` and push. Render redeploys on
+push (Auto-Deploy), or use **Manual Deploy → Deploy latest commit**.
+
+**If you add a Python dependency:** add it to `pyproject.toml` *and* to the
+build command in Render → `sous-chef` → Settings, before or with the push.
+Keep `render.yaml`'s build command matching too.
+
+**If the URL ever changes:** sign-in is tied to it. Update `AUTH_RESOURCE`,
+Neon's login page, consent page, MCP resource and trusted domain, then every
+user removes the connector and signs in again.
+
+Free tier: the instance sleeps when idle, so the first call after a nap takes ~30s.
 
 ## Sign-in
 
